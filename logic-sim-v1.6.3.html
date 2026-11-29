@@ -1,0 +1,1576 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>门电路仿真模拟器 - 波形接收机完美修复版</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{overflow:hidden;background:#0a0a0a;font-family:'Segoe UI',system-ui,sans-serif;touch-action:none;-webkit-user-select:none;user-select:none;cursor:default}
+canvas{display:block;cursor:default}
+.version-tag{position:fixed;top:12px;left:12px;color:rgba(255,255,255,.18);font-size:16px;font-family:'SF Mono',monospace;pointer-events:none;letter-spacing:1px}
+.hint{position:fixed;bottom:12px;left:12px;color:rgba(255,255,255,.2);font-size:11px;pointer-events:none;text-align:left;line-height:1.6}
+
+/* 右键上下文菜单 */
+#ctxMenu{position:absolute;display:none;background:#18181b;border:1px solid rgba(255,255,255,0.15);border-radius:6px;box-shadow:0 10px 25px rgba(0,0,0,0.5);z-index:1000;padding:4px 0;min-width:160px}
+.ctx-item{padding:8px 16px;font-size:12px;color:#d4d4d4;cursor:pointer;display:flex;align-items:center;justify-content:space-between}
+.ctx-item:hover{background:#27272a;color:#ffffff}
+.ctx-sep{height:1px;background:rgba(255,255,255,0.08);margin:4px 0}
+
+#fileIn{display:none}
+</style>
+</head>
+<body>
+<input type="file" id="fileIn" accept=".json,application/json">
+<canvas id="canvas"></canvas>
+<div class="version-tag">门电路仿真模拟器 v1.6.3</div>
+<div class="hint">
+PC端: 左键选区连线 | 中键/空格+左键缩放平移 | 右键呼出菜单<br>
+手机端: 单指选区连线 | 双指平移缩放 | 长按呼出菜单<br>
+右键点击【波形分析接收机】可自由调整轨道数量与名称、采样率
+</div>
+
+<!-- 右键菜单 -->
+<div id="ctxMenu">
+  <div class="ctx-item" onclick="ctxAction('copy')">复制 <span>Ctrl+C</span></div>
+  <div class="ctx-item" onclick="ctxAction('paste')">粘贴 <span>Ctrl+V</span></div>
+  <div class="ctx-sep"></div>
+  <div class="ctx-item" id="ctxWaveConfig" style="display:none;" onclick="openWaveConfig()">⚙ 配置波形参数...</div>
+  <div class="ctx-item" onclick="ctxAction('subcircuit')">封装子电路</div>
+  <div class="ctx-item" onclick="ctxAction('delete')">删除 <span>Del</span></div>
+  <div class="ctx-sep"></div>
+  <div class="ctx-item" onclick="ctxAction('clear')">清空画布</div>
+</div>
+
+<script>
+const P={showGrid:1,showAxes:1,gridOpacity:0.2};
+const C=document.getElementById('canvas'),X=C.getContext('2d');
+let W,H,V={x:0,y:0,zoom:1,minZoom:0.05,maxZoom:50};
+let isPanning=false,panStartScreen={},panStartView={},isSpaceDown=false;
+let isTouchPanning=false,isTouchPinching=false,touchPinchStartDist=0,touchPinchStartZoom=1;
+let touchPinchCenter={},touchPinchView={},touchPanStartScreen={},touchPanStartView={};
+
+const LAYOUT={btnSize:28,gap:8,titleHeight:28,panelTopOffset:4};
+
+// ============================================================
+// 右键菜单与组件配置交互逻辑
+// ============================================================
+let ctxTargetCompId = null;
+
+function showCtxMenu(screenX, screenY, comp){
+    const menu = document.getElementById('ctxMenu');
+    const waveCfgItem = document.getElementById('ctxWaveConfig');
+    if(comp && comp.type === 'WAVE'){
+        ctxTargetCompId = comp.id;
+        waveCfgItem.style.display = 'flex';
+    } else {
+        ctxTargetCompId = null;
+        waveCfgItem.style.display = 'none';
+    }
+    menu.style.display = 'block';
+    menu.style.left = screenX + 'px';
+    menu.style.top = screenY + 'px';
+}
+function hideCtxMenu(){ document.getElementById('ctxMenu').style.display = 'none'; }
+
+function openWaveConfig(){
+    hideCtxMenu();
+    if(ctxTargetCompId === null) return;
+    const comp = byId(ctxTargetCompId);
+    if(!comp || comp.type !== 'WAVE') return;
+
+    if(!comp.trackNames) comp.trackNames = ['CH1', 'CH2'];
+
+    const newTracks = prompt(`请设置波形分析接收机的轨道数量 (当前: ${comp.trackNames.length}):`, comp.trackNames.length);
+    if(newTracks !== null){
+        const tNum = parseInt(newTracks);
+        if(!isNaN(tNum) && tNum >= 1 && tNum <= 8){
+            while(comp.trackNames.length < tNum){
+                comp.trackNames.push('CH' + (comp.trackNames.length + 1));
+            }
+            while(comp.trackNames.length > tNum){
+                comp.trackNames.pop();
+            }
+            // 依次自定义每一条轨道的名称
+            for(let i=0; i<comp.trackNames.length; i++){
+                const customName = prompt(`请输入第 ${i+1} 条轨道的名称:`, comp.trackNames[i]);
+                if(customName) comp.trackNames[i] = customName;
+            }
+            addLog(`波形组件 #${comp.id} 轨道数调整为 ${tNum}`);
+        } else {
+            alert('请输入 1 到 8 之间的有效数字');
+        }
+    }
+
+    const newRate = prompt(`请设置采样率/间隔帧数 (当前: ${comp.sampleInterval || 5}):`, comp.sampleInterval || 5);
+    if(newRate !== null){
+        const rNum = parseInt(newRate);
+        if(!isNaN(rNum) && rNum >= 1 && rNum <= 60){
+            comp.sampleInterval = rNum;
+            addLog(`波形组件 #${comp.id} 采样率调整为每 ${rNum} 帧采样一次`);
+        } else {
+            alert('请输入 1 到 60 之间的有效数字');
+        }
+    }
+}
+
+function ctxAction(action){
+    hideCtxMenu();
+    if(action === 'copy') copySelection();
+    else if(action === 'paste') pasteSelection();
+    else if(action === 'subcircuit') createSubcircuit();
+    else if(action === 'delete') deleteSel();
+    else if(action === 'clear') clearAll();
+}
+window.addEventListener('mousedown', (e) => { if(e.button !== 2) hideCtxMenu(); });
+
+// ============================================================
+// 日志系统
+// ============================================================
+const LOGS=[];
+function addLog(msg){
+    const time=new Date().toTimeString().split(' ')[0];
+    LOGS.unshift(`[${time}] ${msg}`);
+    if(LOGS.length>100)LOGS.pop();
+}
+
+// ============================================================
+// 撤销/恢复系统
+// ============================================================
+const HISTORY_STACK=[];
+const REDO_STACK=[];
+const MAX_HISTORY=50;
+
+function saveState(){
+    const state={
+        comps:JSON.parse(JSON.stringify(comps)),
+        wires:JSON.parse(JSON.stringify(wires)),
+        customDefs:JSON.parse(JSON.stringify(CUSTOM_DEFS)),
+        nextCid, nextWid
+    };
+    HISTORY_STACK.push(state);
+    if(HISTORY_STACK.length>MAX_HISTORY) HISTORY_STACK.shift();
+    REDO_STACK.length=0;
+}
+
+function undo(){
+    if(HISTORY_STACK.length===0){ addLog('无可撤销的操作'); return; }
+    const currentState={ comps:JSON.parse(JSON.stringify(comps)), wires:JSON.parse(JSON.stringify(wires)), customDefs:JSON.parse(JSON.stringify(CUSTOM_DEFS)), nextCid, nextWid };
+    REDO_STACK.push(currentState);
+    const prevState=HISTORY_STACK.pop();
+    comps=prevState.comps; wires=prevState.wires;
+    if(prevState.customDefs) { CUSTOM_DEFS=prevState.customDefs; rebuildCustomMenus(); }
+    nextCid=prevState.nextCid; nextWid=prevState.nextWid;
+    selC=null; selW=null; selIDs.clear();
+    rebuild(); simulate(); addLog('执行撤销操作');
+}
+
+function redo(){
+    if(REDO_STACK.length===0){ addLog('无可恢复的操作'); return; }
+    const currentState={ comps:JSON.parse(JSON.stringify(comps)), wires:JSON.parse(JSON.stringify(wires)), customDefs:JSON.parse(JSON.stringify(CUSTOM_DEFS)), nextCid, nextWid };
+    HISTORY_STACK.push(currentState);
+    const nextState=REDO_STACK.pop();
+    comps=nextState.comps; wires=nextState.wires;
+    if(nextState.customDefs) { CUSTOM_DEFS=nextState.customDefs; rebuildCustomMenus(); }
+    nextCid=nextState.nextCid; nextWid=nextState.nextWid;
+    selC=null; selW=null; selIDs.clear();
+    rebuild(); simulate(); addLog('执行恢复操作');
+}
+
+// ============================================================
+// 门电路核心与波形接收机组件定义
+// ============================================================
+const CELL=20, PIN=10, ROW=22;
+const HI='#22c55e', LO='#52525b';
+const FONT='"Segoe UI",system-ui,sans-serif';
+
+const BUILTIN_DEF = {
+  AND:  {name:'与门', sym:'AND', group:'基本门', ins:['A','B'], outs:['Y'], fn:i=>[i[0]&i[1]]},
+  OR:   {name:'或门', sym:'OR', group:'基本门', ins:['A','B'], outs:['Y'], fn:i=>[i[0]|i[1]]},
+  NOT:  {name:'非门', sym:'NOT', group:'基本门', ins:['A'], outs:['Y'], inv:true, fn:i=>[i[0]^1]},
+  NAND: {name:'与非门', sym:'NAND', group:'基本门', ins:['A','B'], outs:['Y'], inv:true, fn:i=>[(i[0]&i[1])^1]},
+  NOR:  {name:'或非门', sym:'NOR', group:'基本门', ins:['A','B'], outs:['Y'], inv:true, fn:i=>[(i[0]|i[1])^1]},
+  XOR:  {name:'异或门', sym:'XOR', group:'基本门', ins:['A','B'], outs:['Y'], fn:i=>[i[0]^i[1]]},
+  XNOR: {name:'同或门', sym:'XNOR', group:'基本门', ins:['A','B'], outs:['Y'], inv:true, fn:i=>[(i[0]^i[1])^1]},
+
+  SW:  {name:'开关', sym:'', group:'输入输出', ins:[], outs:['Q'], src:true, w:56},
+  CLK: {name:'时钟', sym:'', group:'输入输出', ins:[], outs:['Q'], src:true, w:64},
+  LED: {name:'LED', sym:'', group:'输入输出', ins:['A'], outs:[], w:56},
+
+  HA:   {name:'半加器', sym:'半加器', group:'组合模块', ins:['A','B'], outs:['S','C'], w:90,
+         fn:i=>[i[0]^i[1], i[0]&i[1]]},
+  FA:   {name:'全加器', sym:'全加器', group:'组合模块', ins:['A','B','Cin'], outs:['S','Cout'], w:90,
+         fn:i=>[i[0]^i[1]^i[2], (i[0]&i[1])|(i[2]&(i[0]^i[1]))]},
+  MUX4: {name:'4选1选择器', sym:'4选1', group:'组合模块', ins:['D0','D1','D2','D3','S0','S1'], outs:['Y'], w:90,
+         fn:i=>[i[(i[5]<<1)|i[4]]]},
+  DEC:  {name:'2-4译码器', sym:'2-4译码', group:'组合模块', ins:['A0','A1'], outs:['Y0','Y1','Y2','Y3'], w:90,
+         fn:i=>{const k=(i[1]<<1)|i[0]; return [0,1,2,3].map(j=>j===k?1:0);}},
+
+  DFF: {name:'D触发器', sym:'D触发器', group:'时序', ins:['D','CLK'], outs:['Q','QN'], w:90, seq:true, clk:1,
+        next:(c,i)=>i[0]},
+  JK:  {name:'JK触发器', sym:'JK触发器', group:'时序', ins:['J','K','CLK'], outs:['Q','QN'], w:90, seq:true, clk:2,
+        next:(c,i)=>{const [j,k]=i; if(j&&k) return c.q^1; if(j) return 1; if(k) return 0; return c.q;}},
+
+  SEG: {name:'7段数码管', sym:'', group:'显示', ins:['a','b','c','d','e','f','g'], outs:[], w:120, disp:true},
+  BUS4: {name:'4位总线源', sym:'BUS4', group:'高级总线', ins:[], outs:['B0','B1','B2','B3'], w:90, bus:true, src:true},
+  ALU4: {name:'4位ALU', sym:'ALU', group:'高级数字模块', ins:['A0','A1','A2','A3','B0','B1','B2','B3','M','S0','S1'], outs:['Y0','Y1','Y2','Y3','Cout'], w:110,
+         fn:i=>{
+           const a = (i[3]<<3)|(i[2]<<2)|(i[1]<<1)|i[0];
+           const b = (i[7]<<3)|(i[6]<<2)|(i[5]<<1)|i[4];
+           const m = i[8]; const s = (i[10]<<1)|i[9];
+           let res = 0, cout = 0;
+           if(m === 1){
+             if(s === 0) res = a & b; else if(s === 1) res = a | b; else if(s === 2) res = a ^ b; else res = ~a & 0x0F;
+           } else {
+             if(s === 0) { const sum = a + b; res = sum & 0x0F; cout = (sum > 15)?1:0; }
+             else if(s === 1) { const sub = a - b; res = (sub >= 0 ? sub : (16 + sub)) & 0x0F; cout = (sub < 0)?1:0; }
+             else if(s === 2) res = a; else res = b;
+           }
+           return [res&1, (res>>1)&1, (res>>2)&1, (res>>3)&1, cout];
+         }},
+  RAM8: {name:'8字节RAM', sym:'RAM', group:'高级数字模块', ins:['D0','D1','D2','D3','A0','A1','A2','WE','CLK'], outs:['Q0','Q1','Q2','Q3'], w:110, seq:true, clk:8,
+        next:(c,i)=>{
+          if(!c.mem) c.mem = new Array(8).fill(0);
+          const data = (i[3]<<3)|(i[2]<<2)|(i[1]<<1)|i[0];
+          const addr = (i[6]<<2)|(i[5]<<1)|i[4];
+          if(i[7] === 1) c.mem[addr] = data;
+          return c.mem[addr];
+        }},
+
+  WAVE: {name:'波形分析接收机', sym:'波形分析', group:'高级显示', ins:['CH1', 'CH2'], outs:[], w:320, waveViewer:true}
+};
+
+let CUSTOM_DEFS = {};
+function getDef(type){ return BUILTIN_DEF[type] || CUSTOM_DEFS[type]; }
+
+const EXAMPLES = {
+  ha: {
+    components: [
+      {id:1, type:'SW', x:-120, y:-80, v:1, q:0},
+      {id:2, type:'SW', x:-120, y:20, v:0, q:0},
+      {id:3, type:'HA', x:60, y:-30, v:0, q:0},
+      {id:4, type:'LED', x:240, y:-50, v:0, q:0},
+      {id:5, type:'LED', x:240, y:40, v:0, q:0},
+      {id:6, type:'WAVE', x:40, y:120, v:0, q:0, trackNames:['Sum', 'Carry'], sampleInterval:5}
+    ],
+    wires: [
+      {from:[1,0], to:[3,0]}, {from:[2,0], to:[3,1]},
+      {from:[3,0], to:[4,0]}, {from:[3,1], to:[5,0]},
+      {from:[3,0], to:[6,0]}, {from:[3,1], to:[6,1]}
+    ]
+  }
+};
+
+let comps = [], wires = [], nextCid = 1, nextWid = 1;
+let inSrc = new Map(), VAL = new Map();
+let unstable = false, autoTimer = null, selC = null, selW = null, drag = null;
+let selIDs = new Set();
+let boxSelect = null;
+let clipboard = null;
+let frameCount = 0;
+
+function byId(id){ return comps.find(c => c.id === id); }
+
+function getComponentIns(c){
+  if(c.type === 'WAVE'){
+    if(!c.trackNames) c.trackNames = ['CH1', 'CH2'];
+    return c.trackNames;
+  }
+  const d = getDef(c.type);
+  return d ? d.ins : [];
+}
+
+function dims(c){
+  const d = getDef(c.type);
+  if(!d) return {w: 72, h: 40};
+  if(c.type === 'WAVE'){
+    if(!c.trackNames) c.trackNames = ['CH1', 'CH2'];
+    const tNum = c.trackNames.length;
+    const h = Math.max(160, tNum * 32 + 30);
+    return {w: 320, h};
+  }
+  const n = Math.max(d.ins.length, d.outs.length, 1);
+  const h = n * ROW + 14;
+  let w = d.w || 90;
+  if(['AND','OR','NOT','NAND','NOR','XOR','XNOR'].includes(c.type)) w = Math.max(72, h);
+  else if(['SW','CLK','LED','BUS4'].includes(c.type)) w = h;
+  return {w, h};
+}
+
+function pinTip(c, side, k){
+  const d = getDef(c.type);
+  const {w, h} = dims(c);
+  if(c.type === 'WAVE'){
+    if(!c.trackNames) c.trackNames = ['CH1', 'CH2'];
+    const tNum = c.trackNames.length;
+    const trackH = (h - 20) / tNum;
+    const y = c.y + 20 + k * trackH + trackH / 2;
+    return side === 'in' ? {x: c.x - PIN, y} : {x: c.x + w + PIN, y};
+  }
+  const n = side === 'in' ? getComponentIns(c).length : d.outs.length;
+  const y = c.y + (h - n * ROW) / 2 + ROW / 2 + k * ROW;
+  return side === 'in' ? {x: c.x - PIN, y} : {x: c.x + w + PIN, y};
+}
+function snap(v){ return Math.round(v / CELL) * CELL; }
+
+function hitPin(p){
+  for(const c of comps){
+    const d = getDef(c.type);
+    if(!d) continue;
+    const ins = getComponentIns(c);
+    for(let k = 0; k < ins.length; k++){
+      const t = pinTip(c, 'in', k);
+      if(Math.hypot(t.x - p.x, t.y - p.y) <= 12 / V.zoom) return {id: c.id, p: k, side: 'in'};
+    }
+    for(let k = 0; k < d.outs.length; k++){
+      const t = pinTip(c, 'out', k);
+      if(Math.hypot(t.x - p.x, t.y - p.y) <= 12 / V.zoom) return {id: c.id, p: k, side: 'out'};
+    }
+  }
+  return null;
+}
+function hitBody(p){
+  for(let i = comps.length - 1; i >= 0; i--){
+    const c = comps[i], {w, h} = dims(c);
+    if(p.x >= c.x && p.x <= c.x + w && p.y >= c.y && p.y <= c.y + h) return c;
+  }
+  return null;
+}
+function bez(p0, p1, p2, p3, t){
+  const u = 1 - t;
+  return u*u*u*p0 + 3*u*u*t*p1 + 3*u*t*t*p2 + t*t*t*p3;
+}
+function wireGeom(w){
+  const A = byId(w.from.c), B = byId(w.to.c);
+  if(!A || !B) return null;
+  const a = pinTip(A, 'out', w.from.p), b = pinTip(B, 'in', w.to.p);
+  const dx = Math.max(40, Math.abs(b.x - a.x) * 0.5);
+  return {a, b, c1: {x: a.x + dx, y: a.y}, c2: {x: b.x - dx, y: b.y}};
+}
+function hitWire(p){
+  for(let i = wires.length - 1; i >= 0; i--){
+    const g = wireGeom(wires[i]);
+    if(!g) continue;
+    for(let t = 0; t <= 1.0001; t += 0.04){
+      const x = bez(g.a.x, g.c1.x, g.c2.x, g.b.x, t);
+      const y = bez(g.a.y, g.c1.y, g.c2.y, g.b.y, t);
+      if(Math.hypot(x - p.x, y - p.y) < 8 / V.zoom) return wires[i];
+    }
+  }
+  return null;
+}
+
+function inVal(cid, k){
+  const w = inSrc.get(cid + ':' + k);
+  return w ? (VAL.get(w.from.c + ':' + w.from.p) || 0) : 0;
+}
+
+function evalOuts(c){
+  const d = getDef(c.type);
+  if(!d) return [];
+  if(d.src) {
+    if(c.type === 'BUS4'){
+      const val = c.v !== undefined ? c.v : 0;
+      return [val&1, (val>>1)&1, (val>>2)&1, (val>>3)&1];
+    }
+    return [c.v ? 1 : 0];
+  }
+  if(d.seq) {
+    if(c.type === 'RAM8'){
+      if(!c.mem) c.mem = new Array(8).fill(0);
+      const val = c.q !== undefined ? c.q : 0;
+      return [val&1, (val>>1)&1, (val>>2)&1, (val>>3)&1];
+    }
+    return [c.q ? 1 : 0, c.q ? 0 : 1];
+  }
+  if(d.fn) return d.fn(getComponentIns(c).map((_, k) => inVal(c.id, k)));
+
+  if(d.subcircuit){
+    const sub = d.subcircuit;
+    if(!c.subState){
+      c.subState = {
+        VAL: new Map(),
+        inSrc: new Map(),
+        comps: sub.comps.map(sc => ({...sc, q: 0, pclk: 0}))
+      };
+      sub.wires.forEach(sw => { c.subState.inSrc.set(sw.to.c + ':' + sw.to.p, sw); });
+    }
+    const subVAL = c.subState.VAL;
+    const subComps = c.subState.comps;
+    const subInSrc = c.subState.inSrc;
+
+    const getSubInVal = (scId, k) => {
+      const sw = subInSrc.get(scId + ':' + k);
+      if(sw) return subVAL.get(sw.from.c + ':' + sw.from.p) || 0;
+      return 0;
+    };
+
+    d.ins.forEach((inName, idx) => {
+      const extVal = inVal(c.id, idx);
+      const targetId = sub.inputMap[inName];
+      const targetComp = subComps.find(sc => sc.id === targetId);
+      if(targetComp){
+        if(targetComp.type === 'SW' || targetComp.type === 'CLK') targetComp.v = extVal;
+        else subVAL.set(targetComp.id + ':0', extVal);
+      }
+    });
+
+    const subSettle = () => {
+      for(let it = 0; it < 60; it++){
+        let changed = false;
+        subComps.forEach(sc => {
+          const scDef = getDef(sc.type);
+          if(!scDef) return;
+          let outArr = [];
+          if(scDef.src) outArr = [sc.v !== undefined ? sc.v : 0];
+          else if(scDef.seq) outArr = [sc.q !== undefined ? sc.q : 0, sc.q ? 0 : 1];
+          else if(scDef.fn) {
+            const ins = scDef.ins.map((_, k) => getSubInVal(sc.id, k));
+            outArr = scDef.fn(ins);
+          }
+          outArr.forEach((v, i) => {
+            const key = sc.id + ':' + i;
+            if(subVAL.get(key) !== v){ subVAL.set(key, v); changed = true; }
+          });
+        });
+        if(!changed) break;
+      }
+    };
+    subSettle();
+
+    return d.outs.map((outName, idx) => {
+      const targetId = sub.outputMap[outName];
+      return targetId !== undefined ? (subVAL.get(targetId + ':0') || 0) : 0;
+    });
+  }
+  return [];
+}
+
+function settle(){
+  for(let it = 0; it < 60; it++){
+    let changed = false;
+    for(const c of comps){
+      const nextOuts = evalOuts(c);
+      nextOuts.forEach((v, i) => {
+        const key = c.id + ':' + i;
+        const cur = VAL.get(key) !== undefined ? VAL.get(key) : 0;
+        if(cur !== v){ VAL.set(key, v); changed = true; }
+      });
+    }
+    if(!changed) return true;
+  }
+  return true;
+}
+
+function simulate(){
+  settle();
+  for(let r = 0; r < 5; r++){
+    const edges = [];
+    for(const c of comps){
+      const d = getDef(c.type);
+      if(!d || !d.seq) continue;
+      const clk = inVal(c.id, d.clk);
+      if(c.pclk === 0 && clk === 1) edges.push(c);
+      c.pclk = clk;
+    }
+    if(!edges.length) break;
+    const nq = edges.map(c => {
+      const d = getDef(c.type);
+      if(c.type === 'RAM8'){
+        if(!c.mem) c.mem = new Array(8).fill(0);
+        const ins = d.ins.map((_, k) => inVal(c.id, k));
+        return d.next(c, ins);
+      }
+      return d.next(c, d.ins.map((_, k) => inVal(c.id, k))) ? 1 : 0;
+    });
+    edges.forEach((c, i) => { c.q = nq[i]; });
+    settle();
+  }
+  unstable = false;
+}
+
+const MAX_WAVE_SAMPLES = 80;
+function sampleWaveforms(){
+  frameCount++;
+  comps.forEach(c => {
+    if(c.type === 'WAVE'){
+      const interval = c.sampleInterval || 5;
+      if(frameCount % interval === 0){
+        if(!c.history) c.history = [];
+        if(!c.trackNames) c.trackNames = ['CH1', 'CH2'];
+        const tNum = c.trackNames.length;
+        const sampleValues = [];
+        for(let k=0; k<tNum; k++){
+          sampleValues.push(inVal(c.id, k));
+        }
+        c.history.push(sampleValues);
+        if(c.history.length > MAX_WAVE_SAMPLES) c.history.shift();
+      }
+    }
+  });
+}
+
+function pulseClocks(){
+  saveState();
+  comps.forEach(c => { if(c.type === 'CLK') c.v = 0; });
+  simulate(); sampleWaveforms();
+  comps.forEach(c => { if(c.type === 'CLK') c.v = 1; });
+  simulate(); sampleWaveforms();
+  comps.forEach(c => { if(c.type === 'CLK') c.v = 0; });
+  simulate(); sampleWaveforms();
+  addLog('执行单步时钟脉冲');
+}
+function toggleClocks(){
+  comps.forEach(c => { if(c.type === 'CLK') c.v ^= 1; });
+  simulate(); sampleWaveforms();
+}
+
+function rebuild(){
+  inSrc = new Map();
+  for(const w of wires) inSrc.set(w.to.c + ':' + w.to.p, w);
+}
+function connect(o, i){
+  saveState();
+  wires = wires.filter(w => !(w.to.c === i.id && w.to.p === i.p));
+  wires.push({id: nextWid++, from: {c: o.id, p: o.p}, to: {c: i.id, p: i.p}});
+  rebuild();
+  simulate();
+  addLog('添加连线成功');
+}
+function addComp(type, cx, cy){
+  saveState();
+  const c = {id: nextCid++, type, x: 0, y: 0, v: 0, q: 0, pclk: 0};
+  if(type === 'RAM8') c.mem = new Array(8).fill(0);
+  if(type === 'WAVE') { c.history = []; c.trackNames = ['CH1', 'CH2']; c.sampleInterval = 5; }
+  const {w, h} = dims(c);
+  c.x = snap(cx - w / 2);
+  c.y = snap(cy - h / 2);
+  comps.push(c);
+  selC = c.id; selW = null; selIDs.clear(); selIDs.add(c.id);
+  rebuild();
+  simulate();
+  const def = getDef(type);
+  addLog(`添加元件: ${def ? def.name : type}`);
+}
+
+function createSubcircuit(){
+  const targetIDs = selIDs.size > 0 ? Array.from(selIDs) : (selC !== null ? [selC] : []);
+  if(targetIDs.length === 0){ addLog('请先选中要封装的电路元件'); alert('请先选中要封装的电路元件'); return; }
+  const subName = prompt('请输入自定义子电路名称:', 'Sub_' + Object.keys(CUSTOM_DEFS).length);
+  if(!subName) return;
+
+  saveState();
+  const subComps = comps.filter(c => targetIDs.includes(c.id));
+  const subWires = wires.filter(w => targetIDs.includes(w.from.c) && targetIDs.includes(w.to.c));
+
+  const inputComps = subComps.filter(c => c.type === 'SW' || c.type === 'CLK');
+  const outputComps = subComps.filter(c => c.type === 'LED');
+
+  const ins = inputComps.map((c, idx) => c.type === 'CLK' ? 'CLK' : 'I' + idx);
+  const outs = outputComps.map((c, idx) => 'O' + idx);
+
+  const inputMap = {};
+  inputComps.forEach((c, idx) => { inputMap[c.type === 'CLK' ? 'CLK' : 'I' + idx] = c.id; });
+
+  const outputMap = {};
+  outputComps.forEach((c, idx) => { outputMap['O' + idx] = c.id; });
+
+  const defKey = 'SUB_' + Date.now();
+  CUSTOM_DEFS[defKey] = {
+    name: subName,
+    sym: subName,
+    group: '自定义子电路',
+    ins: ins,
+    outs: outs,
+    w: Math.max(90, Math.max(ins.length, outs.length) * 35),
+    subcircuit: {
+      comps: JSON.parse(JSON.stringify(subComps)),
+      wires: JSON.parse(JSON.stringify(subWires)),
+      inputMap,
+      outputMap
+    }
+  };
+
+  const elemMenu = MENUS.find(m => m.id === 'elements');
+  if(elemMenu){
+    elemMenu.items.push({type:'spawnItem', label:`+ ${subName}`, compType: defKey});
+    updateMenuDimensions(elemMenu);
+  }
+  addLog(`成功封装子电路: ${subName}`);
+  alert(`封装成功！可在“元件添加菜单”底部放置「${subName}」。`);
+}
+
+function rebuildCustomMenus(){
+  const elemMenu = MENUS.find(m => m.id === 'elements');
+  if(!elemMenu) return;
+  elemMenu.items = elemMenu.items.filter(item => !item.compType || !item.compType.startsWith('SUB_'));
+  for(const key in CUSTOM_DEFS){
+    const def = CUSTOM_DEFS[key];
+    elemMenu.items.push({type:'spawnItem', label:`+ ${def.name}`, compType: key});
+  }
+  updateMenuDimensions(elemMenu);
+}
+
+function deleteSel(){
+  saveState();
+  let deletedCount = 0;
+  if(selIDs.size > 0){
+    const ids = Array.from(selIDs);
+    comps = comps.filter(c => !selIDs.has(c.id));
+    wires = wires.filter(w => !selIDs.has(w.from.c) && !selIDs.has(w.to.c));
+    deletedCount = ids.length; selIDs.clear();
+  } else if(selC !== null){
+    comps = comps.filter(c => c.id !== selC);
+    wires = wires.filter(w => w.from.c !== selC && w.to.c !== selC);
+    deletedCount = 1; selC = null;
+  } else if(selW !== null){
+    wires = wires.filter(w => w.id !== selW);
+    deletedCount = 1; selW = null;
+  }
+  if(deletedCount > 0){ rebuild(); simulate(); addLog(`删除 ${deletedCount} 项`); }
+}
+
+function clearAll(){
+  saveState();
+  comps = []; wires = []; VAL = new Map();
+  selC = null; selW = null; selIDs.clear();
+  rebuild(); simulate(); addLog('清空画布');
+}
+
+function copySelection(){
+  const targetIDs = selIDs.size > 0 ? Array.from(selIDs) : (selC !== null ? [selC] : []);
+  if(targetIDs.length === 0){ addLog('没有选中可复制的元件'); return; }
+  const subComps = comps.filter(c => targetIDs.includes(c.id));
+  const idMap = new Map();
+  const newComps = subComps.map((c, idx) => {
+    const newId = idx + 1;
+    idMap.set(c.id, newId);
+    return {...c, id: newId, x: c.x + 40, y: c.y + 40};
+  });
+  const subWires = wires.filter(w => targetIDs.includes(w.from.c) && targetIDs.includes(w.to.c));
+  const newWires = subWires.map(w => ({
+    id: w.id,
+    from: {c: idMap.get(w.from.c), p: w.from.p},
+    to: {c: idMap.get(w.to.c), p: w.to.p}
+  }));
+  clipboard = {components: newComps, wires: newWires};
+  addLog(`已复制 ${newComps.length} 个元件`);
+}
+
+function pasteSelection(){
+  if(!clipboard || clipboard.components.length === 0){ addLog('剪贴板为空'); return; }
+  saveState();
+  const idMap = new Map();
+  selIDs.clear();
+  const pastedComps = clipboard.components.map(c => {
+    const newId = nextCid++;
+    idMap.set(c.id, newId);
+    const nc = {...c, id: newId, history: c.type==='WAVE'?[]:undefined, trackNames: c.trackNames?[...c.trackNames]:undefined};
+    comps.push(nc); selIDs.add(newId);
+    return nc;
+  });
+  clipboard.wires.forEach(w => {
+    const fc = idMap.get(w.from.c), tc = idMap.get(w.to.c);
+    if(fc !== undefined && tc !== undefined){
+      wires.push({id: nextWid++, from: {c: fc, p: w.from.p}, to: {c: tc, p: w.to.p}});
+    }
+  });
+  rebuild(); simulate(); addLog(`粘贴了 ${pastedComps.length} 个元件`);
+}
+
+function loadData(data){
+  if(!data || !Array.isArray(data.components) || !Array.isArray(data.wires)) return;
+  saveState();
+  if(data.customDefs) { CUSTOM_DEFS = data.customDefs; rebuildCustomMenus(); }
+  const nc = [], ids = new Set();
+  for(const r of data.components){
+    if(!r || !getDef(r.type) || !Number.isInteger(r.id) || ids.has(r.id)) continue;
+    ids.add(r.id);
+    nc.push({
+      id: r.id, type: r.type, x: +r.x || 0, y: +r.y || 0, v: r.v ? 1 : 0, q: r.q ? 1 : 0, pclk: 0,
+      trackNames: r.trackNames ? [...r.trackNames] : (r.type==='WAVE'?['CH1','CH2']:undefined),
+      sampleInterval: r.sampleInterval || 5,
+      mem: r.mem ? [...r.mem] : (r.type==='RAM8'?new Array(8).fill(0):undefined),
+      history: r.type==='WAVE'?[]:undefined
+    });
+  }
+  const map = new Map();
+  for(const r of data.wires){
+    if(!r || !Array.isArray(r.from) || !Array.isArray(r.to)) continue;
+    const a = nc.find(c => c.id === r.from[0]), b = nc.find(c => c.id === r.to[0]);
+    if(!a || !b) continue;
+    const defA = getDef(a.type), defB = getDef(b.type);
+    if(!defA || !defB) continue;
+    if(r.from[1] >= defA.outs.length || r.to[1] >= getComponentIns(b).length) continue;
+    map.set(b.id + ':' + r.to[1], {id: nextWid++, from: {c: a.id, p: r.from[1]}, to: {c: b.id, p: r.to[1]}});
+  }
+  comps = nc; wires = [...map.values()];
+  nextCid = nc.reduce((m, c) => Math.max(m, c.id), 0) + 1;
+  VAL = new Map(); selC = null; selW = null; selIDs.clear();
+  rebuild(); simulate(); addLog('成功加载电路数据');
+}
+
+function exportJSON(){
+  const data = {
+    format: 'logic-circuit',
+    version: 1,
+    customDefs: CUSTOM_DEFS,
+    components: comps.map(c => ({id: c.id, type: c.type, x: c.x, y: c.y, v: c.v, q: c.q, mem: c.mem, trackNames: c.trackNames, sampleInterval: c.sampleInterval})),
+    wires: wires.map(w => ({from: [w.from.c, w.from.p], to: [w.to.c, w.to.p]}))
+  };
+  const blob = new Blob([JSON.stringify(data, null, 2)], {type: 'application/json'});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = 'logic-circuit.json';
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  addLog('导出电路 JSON 文件成功');
+}
+
+// ============================================================
+// 菜单项类型定义
+// ============================================================
+const MENU_ITEM_TYPES={
+    separator:{
+        height:12, calcWidth:()=>150,
+        draw:function(x,y,width){
+            X.strokeStyle='rgba(255,255,255,0.06)'; X.lineWidth=1/V.zoom;
+            X.beginPath(); X.moveTo(x+12,y+6); X.lineTo(x+width-12,y+6); X.stroke();
+        },
+        hitTest:()=>false, onPress:()=>{}
+    },
+    toggle:{
+        height:26,
+        calcWidth:function(item){ X.font='12px '+FONT; return Math.max(150, X.measureText(item.label).width + 60); },
+        draw:function(x,y,width,item,isHovered,isPressed){
+            const fontSize=12,toggleWidth=32,toggleHeight=18,toggleRadius=toggleHeight/2;
+            const toggleX=x+width-toggleWidth,toggleY=y+(26-toggleHeight)/2;
+            X.font=fontSize+'px '+FONT; X.fillStyle=isHovered?'#ffffff':'#c8c8c8'; X.textAlign='left'; X.textBaseline='middle';
+            X.fillText(item.label,x,y+13);
+            X.fillStyle=item.value?(isPressed?'rgba(34,197,94,0.3)':'rgba(34,197,94,0.15)'):(isPressed?'rgba(255,255,255,0.08)':'rgba(255,255,255,0.04)');
+            X.strokeStyle=item.value?'rgba(34,197,94,0.3)':'rgba(255,255,255,0.08)'; X.lineWidth=1/V.zoom;
+            X.beginPath(); X.roundRect(toggleX,toggleY,toggleWidth,toggleHeight,toggleRadius); X.fill(); X.stroke();
+            const dotRadius=(toggleHeight-4)/2;
+            const dotX=item.value?toggleX+toggleWidth-dotRadius-2:toggleX+dotRadius+2, dotY=toggleY+toggleHeight/2;
+            X.fillStyle=item.value?HI:LO; X.beginPath(); X.arc(dotX,dotY,dotRadius,0,Math.PI*2); X.fill();
+        },
+        hitTest:()=>true,
+        onPress:function(item){
+            item.value=!item.value;
+            if(item.id==='showGrid') P.showGrid=item.value?1:0;
+            else if(item.id==='showAxes') P.showAxes=item.value?1:0;
+        }
+    },
+    slider:{
+        height:42, calcWidth:()=>180,
+        draw:function(x,y,width,item,isHovered,isPressed,itemIndex,menuSys){
+            const fontSize=11,trackHeight=4,thumbSize=12,trackY=y+24,trackWidth=width-56,valueX=x+width-46;
+            X.font=fontSize+'px '+FONT; X.fillStyle='#888888'; X.textAlign='left'; X.textBaseline='middle';
+            X.fillText(item.label,x,y+8);
+            X.fillStyle=HI; X.font='500 '+fontSize+'px "SF Mono","Consolas",monospace'; X.textAlign='right';
+            X.fillText(String(item.value),x+width,y+8);
+            X.fillStyle='rgba(255,255,255,0.06)'; X.beginPath(); X.roundRect(x,trackY,trackWidth,trackHeight,trackHeight/2); X.fill();
+            const ratio=(item.value-item.min)/(item.max-item.min), fillWidth=trackWidth*ratio;
+            if(fillWidth>0){ X.fillStyle='rgba(34,197,94,0.35)'; X.beginPath(); X.roundRect(x,trackY,fillWidth,trackHeight,trackHeight/2); X.fill(); }
+            const thumbX=x+fillWidth, thumbY=trackY+trackHeight/2;
+            X.fillStyle=isHovered||(menuSys.isDraggingSlider&&menuSys.dragSliderItemIndex===itemIndex)?'#ffffff':HI;
+            X.beginPath(); X.arc(thumbX,thumbY,thumbSize/2,0,Math.PI*2); X.fill();
+        },
+        hitTest:()=>true, onPress:()=>{},
+        onDrag:function(item,worldX,menuSys){
+            const p=menuSys.panel, trackX=p.worldX+12, trackWidth=p.currentWidth-68;
+            const ratio=(worldX-trackX)/trackWidth;
+            item.value=Math.round(item.min+Math.max(0,Math.min(1,ratio))*(item.max-item.min));
+            if(item.id==='gridOpacity') P.gridOpacity=item.value/100;
+        }
+    },
+    button:{
+        height:28, calcWidth:function(item){ X.font='12px '+FONT; return Math.max(150, X.measureText(item.label).width + 32); },
+        draw:function(x,y,width,item,isHovered,isPressed){
+            X.fillStyle=isPressed?'rgba(34,197,94,0.3)':(isHovered?'rgba(255,255,255,0.12)':'rgba(255,255,255,0.06)');
+            X.strokeStyle=isHovered?'rgba(34,197,94,0.5)':'rgba(255,255,255,0.12)'; X.lineWidth=1/V.zoom;
+            X.beginPath(); X.roundRect(x,y,width,26,4); X.fill(); X.stroke();
+            X.font='12px '+FONT; X.fillStyle=isHovered?HI:'#c8c8c8'; X.textAlign='center'; X.textBaseline='middle';
+            X.fillText(item.label,x+width/2,y+13);
+        },
+        hitTest:()=>true, onPress:function(item){if(item.action)item.action();}
+    },
+    info:{
+        height:22, calcWidth:()=>150,
+        draw:function(x,y,width,item){
+            X.font='11px '+FONT; X.fillStyle='#888888'; X.textAlign='left'; X.textBaseline='middle';
+            X.fillText(item.label,x,y+11);
+            const value=item.getValue?item.getValue():'';
+            X.font='500 11px "SF Mono","Consolas",monospace'; X.fillStyle=HI; X.textAlign='right';
+            X.fillText(value,x+width,y+11);
+        },
+        hitTest:()=>false, onPress:()=>{}
+    },
+    spawnItem:{
+        height:28, calcWidth:function(item){ X.font='12px '+FONT; return Math.max(160, X.measureText(item.label).width + 40); },
+        draw:function(x,y,width,item,isHovered){
+            X.fillStyle=isHovered?'rgba(34,197,94,0.15)':'rgba(255,255,255,0.04)';
+            X.strokeStyle=isHovered?'rgba(34,197,94,0.4)':'rgba(255,255,255,0.08)'; X.lineWidth=1/V.zoom;
+            X.beginPath(); X.roundRect(x,y,width,26,4); X.fill(); X.stroke();
+            X.font='12px '+FONT; X.fillStyle=isHovered?'#ffffff':'#c8c8c8'; X.textAlign='left'; X.textBaseline='middle';
+            X.fillText(item.label,x+10,y+13);
+            X.font='10px "SF Mono",monospace'; X.fillStyle=HI; X.textAlign='right';
+            X.fillText('+',x+width-10,y+13);
+        },
+        hitTest:()=>true, onPress:function(item){ addComp(item.compType, V.x, V.y); }
+    },
+    logViewer:{
+        height:150, calcWidth:()=>240,
+        draw:function(x,y,width,item){
+            X.fillStyle='#111115'; X.strokeStyle='rgba(255,255,255,0.1)'; X.lineWidth=1/V.zoom;
+            X.beginPath(); X.roundRect(x,y,width,146,6); X.fill(); X.stroke();
+            X.font='600 11px '+FONT; X.fillStyle='#38bdf8'; X.textAlign='left'; X.textBaseline='middle';
+            X.fillText('实时运行日志', x+8, y+14);
+            X.font='10px "SF Mono",monospace'; X.fillStyle='#a1a1aa';
+            let ly=y+34;
+            for(const l of LOGS.slice(0,8)){ X.fillText(l,x+8,ly); ly+=14; }
+        },
+        hitTest:()=>false, onPress:()=>{}
+    }
+};
+
+const MENUS=[
+    {
+        id: 'elements',
+        title:{worldX:-520,worldY:-300,width:150,height:LAYOUT.titleHeight,text:'元件添加菜单',fontSize:12,bgColor:'rgba(18,18,22,0.96)',borderColor:'rgba(255,255,255,0.12)',cornerRadius:4,isDragging:false,dragStartWorld:{},dragStartObjWorld:{}},
+        toggleBtn:{worldX:-520+150+LAYOUT.gap,worldY:-300,size:LAYOUT.btnSize,bgColor:'rgba(18,18,22,0.96)',borderColor:'rgba(255,255,255,0.12)',cornerRadius:4,isOver:false},
+        panel:{worldX:-520,worldY:-300+LAYOUT.titleHeight+LAYOUT.panelTopOffset,expanded:true,currentWidth:170,currentHeight:520,targetWidth:170,targetHeight:520,collapsedWidth:0,collapsedHeight:0,bgColor:'rgba(18,18,22,0.96)',borderColor:'rgba(255,255,255,0.06)',cornerRadius:8,animSpeed:0.2,isDragging:false,dragStartWorld:{},dragStartObjWorld:{}},
+        hotZoneRadius:40,
+        items:[
+            {type:'spawnItem',label:'+ 与门 (AND)',compType:'AND'},
+            {type:'spawnItem',label:'+ 或门 (OR)',compType:'OR'},
+            {type:'spawnItem',label:'+ 非门 (NOT)',compType:'NOT'},
+            {type:'spawnItem',label:'+ 与非门 (NAND)',compType:'NAND'},
+            {type:'spawnItem',label:'+ 或非门 (NOR)',compType:'NOR'},
+            {type:'spawnItem',label:'+ 异或门 (XOR)',compType:'XOR'},
+            {type:'spawnItem',label:'+ 同或门 (XNOR)',compType:'XNOR'},
+            {type:'spawnItem',label:'+ 开关 (SW)',compType:'SW'},
+            {type:'spawnItem',label:'+ 时钟 (CLK)',compType:'CLK'},
+            {type:'spawnItem',label:'+ LED灯 (LED)',compType:'LED'},
+            {type:'spawnItem',label:'+ 波形分析接收机',compType:'WAVE'},
+            {type:'spawnItem',label:'+ 4位总线 (BUS4)',compType:'BUS4'},
+            {type:'spawnItem',label:'+ 4位ALU',compType:'ALU4'},
+            {type:'spawnItem',label:'+ 8字节RAM',compType:'RAM8'},
+            {type:'spawnItem',label:'+ 半加器 (HA)',compType:'HA'},
+            {type:'spawnItem',label:'+ 全加器 (FA)',compType:'FA'},
+            {type:'spawnItem',label:'+ 4选1 (MUX4)',compType:'MUX4'},
+            {type:'spawnItem',label:'+ 2-4译码器 (DEC)',compType:'DEC'},
+            {type:'spawnItem',label:'+ D触发器 (DFF)',compType:'DFF'},
+            {type:'spawnItem',label:'+ JK触发器 (JK)',compType:'JK'},
+            {type:'spawnItem',label:'+ 7段数码管 (SEG)',compType:'SEG'}
+        ],
+        hoveredItemIndex:-1,pressedItemIndex:-1,isDraggingSlider:false,dragSliderItemIndex:-1
+    },
+    {
+        id: 'settings',
+        title:{worldX:-220,worldY:-300,width:150,height:LAYOUT.titleHeight,text:'仿真与设置菜单',fontSize:12,bgColor:'rgba(18,18,22,0.96)',borderColor:'rgba(255,255,255,0.12)',cornerRadius:4,isDragging:false,dragStartWorld:{},dragStartObjWorld:{}},
+        toggleBtn:{worldX:-220+150+LAYOUT.gap,worldY:-300,size:LAYOUT.btnSize,bgColor:'rgba(18,18,22,0.96)',borderColor:'rgba(255,255,255,0.12)',cornerRadius:4,isOver:false},
+        panel:{worldX:-220,worldY:-300+LAYOUT.titleHeight+LAYOUT.panelTopOffset,expanded:true,currentWidth:170,currentHeight:440,targetWidth:170,targetHeight:440,collapsedWidth:0,collapsedHeight:0,bgColor:'rgba(18,18,22,0.96)',borderColor:'rgba(255,255,255,0.06)',cornerRadius:8,animSpeed:0.2,isDragging:false,dragStartWorld:{},dragStartObjWorld:{}},
+        hotZoneRadius:40,
+        items:[
+            {type:'toggle',id:'showGrid',label:'网格',value:true},
+            {type:'toggle',id:'showAxes',label:'坐标轴',value:true},
+            {type:'slider',id:'gridOpacity',label:'网格透明度',min:0,max:100,value:20},
+            {type:'separator'},
+            {type:'button',label:'单步时钟',action:pulseClocks},
+            {type:'button',label:'切换自动时钟',action:()=>{
+                if(autoTimer){clearInterval(autoTimer);autoTimer=null;addLog('停止自动时钟');}
+                else{autoTimer=setInterval(toggleClocks,500);addLog('启动自动时钟');}
+            }},
+            {type:'button',label:'封装子电路',action:createSubcircuit},
+            {type:'button',label:'撤销 (Ctrl+Z)',action:undo},
+            {type:'button',label:'恢复 (Ctrl+Y)',action:redo},
+            {type:'button',label:'删除选中 (Del)',action:deleteSel},
+            {type:'button',label:'复制 (Ctrl+C)',action:copySelection},
+            {type:'button',label:'粘贴 (Ctrl+V)',action:pasteSelection},
+            {type:'separator'},
+            {type:'button',label:'清空画布',action:clearAll},
+            {type:'button',label:'导出 JSON',action:exportJSON},
+            {type:'button',label:'导入 JSON',action:()=>document.getElementById('fileIn').click()}
+        ],
+        hoveredItemIndex:-1,pressedItemIndex:-1,isDraggingSlider:false,dragSliderItemIndex:-1
+    },
+    {
+        id: 'placeholder1',
+        title:{worldX:80,worldY:-300,width:150,height:LAYOUT.titleHeight,text:'版本占位菜单 A',fontSize:12,bgColor:'rgba(18,18,22,0.96)',borderColor:'rgba(255,255,255,0.12)',cornerRadius:4,isDragging:false,dragStartWorld:{},dragStartObjWorld:{}},
+        toggleBtn:{worldX:80+150+LAYOUT.gap,worldY:-300,size:LAYOUT.btnSize,bgColor:'rgba(18,18,22,0.96)',borderColor:'rgba(255,255,255,0.12)',cornerRadius:4,isOver:false},
+        panel:{worldX:80,worldY:-300+LAYOUT.titleHeight+LAYOUT.panelTopOffset,expanded:true,currentWidth:170,currentHeight:120,targetWidth:170,targetHeight:120,collapsedWidth:0,collapsedHeight:0,bgColor:'rgba(18,18,22,0.96)',borderColor:'rgba(255,255,255,0.06)',cornerRadius:8,animSpeed:0.2,isDragging:false,dragStartWorld:{},dragStartObjWorld:{}},
+        hotZoneRadius:40,
+        items:[
+            {type:'info',label:'状态',getValue:function(){return '预留中...';}},
+            {type:'separator'},
+            {type:'button',label:'未来功能 A',action:()=>addLog('触发未来功能 A')}
+        ],
+        hoveredItemIndex:-1,pressedItemIndex:-1,isDraggingSlider:false,dragSliderItemIndex:-1
+    },
+    {
+        id: 'logMenu',
+        title:{worldX:380,worldY:-300,width:150,height:LAYOUT.titleHeight,text:'实时日志菜单',fontSize:12,bgColor:'rgba(18,18,22,0.96)',borderColor:'rgba(255,255,255,0.12)',cornerRadius:4,isDragging:false,dragStartWorld:{},dragStartObjWorld:{}},
+        toggleBtn:{worldX:380+150+LAYOUT.gap,worldY:-300,size:LAYOUT.btnSize,bgColor:'rgba(18,18,22,0.96)',borderColor:'rgba(255,255,255,0.12)',cornerRadius:4,isOver:false},
+        panel:{worldX:380,worldY:-300+LAYOUT.titleHeight+LAYOUT.panelTopOffset,expanded:true,currentWidth:240,currentHeight:180,targetWidth:240,targetHeight:180,collapsedWidth:0,collapsedHeight:0,bgColor:'rgba(18,18,22,0.96)',borderColor:'rgba(255,255,255,0.06)',cornerRadius:8,animSpeed:0.2,isDragging:false,dragStartWorld:{},dragStartObjWorld:{}},
+        hotZoneRadius:40,
+        items:[
+            {type:'logViewer'}
+        ],
+        hoveredItemIndex:-1,pressedItemIndex:-1,isDraggingSlider:false,dragSliderItemIndex:-1
+    }
+];
+
+function updateMenuDimensions(menu){
+    let maxW = 150;
+    for(const item of menu.items){
+        const typeDef = MENU_ITEM_TYPES[item.type];
+        if(typeDef && typeDef.calcWidth) maxW = Math.max(maxW, typeDef.calcWidth(item));
+    }
+    menu.title.width = maxW;
+    menu.toggleBtn.worldX = menu.title.worldX + maxW + LAYOUT.gap;
+    menu.panel.targetWidth = maxW + LAYOUT.btnSize + LAYOUT.gap;
+    if(!menu.panel.expanded) menu.panel.targetWidth = 0;
+    menu.panel.currentWidth = menu.panel.targetWidth;
+    menu.panel.targetHeight = calculatePanelHeight(menu);
+}
+
+function initCanvas(){
+    const d=devicePixelRatio||1;
+    W=C.width=innerWidth*d;H=C.height=innerHeight*d;
+    C.style.width=innerWidth+'px';C.style.height=innerHeight+'px';
+    X.setTransform(d,0,0,d,0,0);
+}
+window.addEventListener('resize',initCanvas);initCanvas();
+
+function screenToWorld(screenX,screenY){
+    const cx=innerWidth/2,cy=innerHeight/2;
+    return{x:(screenX-cx)/V.zoom+V.x,y:(screenY-cy)/V.zoom+V.y};
+}
+function worldToScreen(worldX,worldY){
+    const cx=innerWidth/2,cy=innerHeight/2;
+    return{x:(worldX-V.x)*V.zoom+cx,y:(worldY-V.y)*V.zoom+cy};
+}
+
+function hitTestTitle(menu,worldX,worldY){
+    const t=menu.title;
+    return worldX>=t.worldX&&worldX<=t.worldX+t.width&&worldY>=t.worldY&&worldY<=t.worldY+t.height;
+}
+function hitTestToggleBtn(menu,worldX,worldY){
+    const b=menu.toggleBtn;
+    return worldX>=b.worldX&&worldX<=b.worldX+b.size&&worldY>=b.worldY&&worldY<=b.worldY+b.size;
+}
+function hitTestPanel(menu,worldX,worldY){
+    const p=menu.panel;
+    if(!p.expanded&&p.currentWidth<10){
+        const dx=worldX-p.worldX,dy=worldY-p.worldY;
+        return Math.hypot(dx,dy)<=menu.hotZoneRadius/V.zoom;
+    }
+    return worldX>=p.worldX&&worldX<=p.worldX+p.currentWidth&&worldY>=p.worldY&&worldY<=p.worldY+p.currentHeight;
+}
+
+function getMenuItemHeight(item){
+    const typeDef=MENU_ITEM_TYPES[item.type];
+    return typeDef?typeDef.height:0;
+}
+
+function hitTestMenuItem(menu,worldX,worldY){
+    const p=menu.panel;
+    if(!p.expanded&&p.currentWidth<10)return -1;
+    const localX=worldX-p.worldX,localY=worldY-p.worldY;
+    if(localX<0||localX>p.currentWidth||localY<0||localY>p.currentHeight)return -1;
+    let currentY=10;
+    for(let i=0;i<menu.items.length;i++){
+        const item=menu.items[i];
+        const itemHeight=getMenuItemHeight(item);
+        const typeDef=MENU_ITEM_TYPES[item.type];
+        if(localY>=currentY&&localY<=currentY+itemHeight&&localX>=12&&localX<=p.currentWidth-12&&typeDef&&typeDef.hitTest())return i;
+        currentY+=itemHeight+2;
+    }
+    return -1;
+}
+
+// ============================================================
+// 双端交互事件系统
+// ============================================================
+let longPressTimer = null;
+
+function setupInputEvents(){
+    window.addEventListener('keydown',onKeyDown);
+    window.addEventListener('keyup',onKeyUp);
+    C.addEventListener('mousedown',onMouseDown);
+    C.addEventListener('mousemove',onMouseMove);
+    C.addEventListener('mouseup',onMouseUp);
+    C.addEventListener('contextmenu', e => {
+        e.preventDefault();
+        const worldPos = screenToWorld(e.clientX, e.clientY);
+        const clickedComp = hitBody(worldPos);
+        showCtxMenu(e.clientX, e.clientY, clickedComp);
+    });
+    C.addEventListener('wheel',onWheel,{passive:false});
+    C.addEventListener('mouseleave',onMouseUp);
+
+    C.addEventListener('touchstart',onTouchStart,{passive:false});
+    C.addEventListener('touchmove',onTouchMove,{passive:false});
+    C.addEventListener('touchend',onTouchEnd,{passive:false});
+    C.addEventListener('touchcancel',onTouchEnd,{passive:false});
+
+    document.getElementById('fileIn').addEventListener('change',e=>{
+        const f=e.target.files[0]; e.target.value=''; if(!f)return;
+        const rd=new FileReader();
+        rd.onload=()=>{ try{loadData(JSON.parse(rd.result));addLog('导入文件成功');}catch(err){addLog('导入文件失败');} };
+        rd.readAsText(f);
+    });
+}
+
+function onKeyDown(event){
+    if(['INPUT', 'SELECT', 'TEXTAREA'].includes(event.target.tagName)) return;
+    if(event.code==='Space'){isSpaceDown=true;}
+    else if(event.code==='Delete'||event.code==='Backspace'){deleteSel();}
+    else if(event.ctrlKey && event.code==='KeyZ'){ event.preventDefault(); if(event.shiftKey) redo(); else undo(); }
+    else if(event.ctrlKey && event.code==='KeyY'){ event.preventDefault(); redo(); }
+    else if(event.ctrlKey && event.code==='KeyC'){ event.preventDefault(); copySelection(); }
+    else if(event.ctrlKey && event.code==='KeyV'){ event.preventDefault(); pasteSelection(); }
+}
+function onKeyUp(event){if(event.code==='Space'){isSpaceDown=false;}}
+
+function onMouseDown(event){
+    hideCtxMenu();
+    const worldPos=screenToWorld(event.clientX,event.clientY);
+
+    for(const m of MENUS){
+        if(hitTestToggleBtn(m,worldPos.x,worldPos.y)){event.preventDefault();event.stopPropagation();togglePanel(m);return;}
+        if(hitTestTitle(m,worldPos.x,worldPos.y)){event.preventDefault();event.stopPropagation();m.title.isDragging=true;m.title.dragStartWorld={x:worldPos.x,y:worldPos.y};m.title.dragStartObjWorld={x:m.title.worldX,y:m.title.worldY};return;}
+        if(hitTestPanel(m,worldPos.x,worldPos.y)){
+            event.preventDefault();event.stopPropagation();
+            const itemIndex=hitTestMenuItem(m,worldPos.x,worldPos.y);
+            if(itemIndex>=0){
+                const item=m.items[itemIndex];
+                const typeDef=MENU_ITEM_TYPES[item.type];
+                if(typeDef&&typeDef.hitTest()){
+                    m.pressedItemIndex=itemIndex;
+                    if(item.type==='slider'){
+                        m.isDraggingSlider=true; m.dragSliderItemIndex=itemIndex;
+                        if(typeDef.onDrag) typeDef.onDrag(item,worldPos.x,m);
+                    }
+                }
+            }else{
+                m.panel.isDragging=true;
+                m.panel.dragStartWorld={x:worldPos.x,y:worldPos.y};
+                m.panel.dragStartObjWorld={x:m.panel.worldX,y:m.panel.worldY};
+            }
+            return;
+        }
+    }
+
+    const pin=hitPin(worldPos);
+    if(pin){
+        selC=null; selW=null;
+        if(pin.side==='in'){
+            const w=inSrc.get(pin.id+':'+pin.p);
+            if(w){
+                wires=wires.filter(x=>x.id!==w.id);
+                rebuild(); simulate();
+                drag={type:'wire', from:{id:w.from.c, p:w.from.p, side:'out'}, x:worldPos.x, y:worldPos.y};
+            }else{
+                drag={type:'wire', from:{id:pin.id, p:pin.p, side:'in'}, x:worldPos.x, y:worldPos.y};
+            }
+        }else{
+            drag={type:'wire', from:{id:pin.id, p:pin.p, side:'out'}, x:worldPos.x, y:worldPos.y};
+        }
+        return;
+    }
+
+    const c=hitBody(worldPos);
+    if(c){
+        if(c.type === 'SW' || c.type === 'BUS4'){
+            if(!selIDs.has(c.id)){ if(!event.shiftKey) selIDs.clear(); selIDs.add(c.id); }
+            selC = c.id; selW = null; saveState();
+            if(c.type === 'SW') c.v ^= 1;
+            else if(c.type === 'BUS4') c.v = (c.v + 1) % 16;
+            simulate(); addLog(`切换 ${c.type} 数值位为 ${c.v}`);
+            
+            const dragComps = comps.filter(comp => selIDs.has(comp.id)).map(comp => ({ id: comp.id, startX: comp.x, startY: comp.y }));
+            drag={ type: 'move', startX: worldPos.x, startY: worldPos.y, comps: dragComps, moved: false };
+            return;
+        }
+
+        if(!selIDs.has(c.id)){ if(!event.shiftKey) selIDs.clear(); selIDs.add(c.id); }
+        selC=c.id; selW=null; saveState();
+        
+        const dragComps = comps.filter(comp => selIDs.has(comp.id)).map(comp => ({ id: comp.id, startX: comp.x, startY: comp.y }));
+        drag={ type: 'move', startX: worldPos.x, startY: worldPos.y, comps: dragComps, moved: false };
+        return;
+    }
+
+    const w=hitWire(worldPos);
+    if(w){ selW=w.id; selC=null; selIDs.clear(); return; }
+
+    if(event.button===1||(event.button===0&&isSpaceDown)){
+        isPanning=true; panStartScreen={x:event.clientX,y:event.clientY}; panStartView={x:V.x,y:V.y};
+        event.preventDefault();
+    } else if(event.button===0){
+        boxSelect={startX:worldPos.x, startY:worldPos.y, endX:worldPos.x, endY:worldPos.y};
+        if(!event.shiftKey) selIDs.clear();
+        selC=null; selW=null;
+    }
+}
+
+function onMouseMove(event){
+    const worldPos=screenToWorld(event.clientX,event.clientY);
+    updateMenuHover(worldPos.x,worldPos.y);
+
+    for(const m of MENUS){
+        if(m.title.isDragging){
+            const dx=worldPos.x-m.title.dragStartWorld.x, dy=worldPos.y-m.title.dragStartWorld.y;
+            const newTitleX=m.title.dragStartObjWorld.x+dx, newTitleY=m.title.dragStartObjWorld.y+dy;
+            const offsetX=newTitleX-m.title.worldX, offsetY=newTitleY-m.title.worldY;
+            m.title.worldX=newTitleX; m.title.worldY=newTitleY;
+            m.toggleBtn.worldX+=offsetX; m.toggleBtn.worldY+=offsetY;
+            m.panel.worldX+=offsetX; m.panel.worldY+=offsetY;
+            return;
+        }
+        if(m.panel.isDragging){
+            const dx=worldPos.x-m.panel.dragStartWorld.x, dy=worldPos.y-m.panel.dragStartWorld.y;
+            m.panel.worldX=m.panel.dragStartObjWorld.x+dx;
+            m.panel.worldY=m.panel.dragStartObjWorld.y+dy;
+            return;
+        }
+        if(m.isDraggingSlider&&m.dragSliderItemIndex>=0){
+            const item=m.items[m.dragSliderItemIndex];
+            const typeDef=MENU_ITEM_TYPES[item.type];
+            if(typeDef&&typeDef.onDrag) typeDef.onDrag(item,worldPos.x,m);
+            return;
+        }
+    }
+
+    if(boxSelect){ boxSelect.endX=worldPos.x; boxSelect.endY=worldPos.y; return; }
+
+    if(drag){
+        if(drag.type==='wire'){ drag.x=worldPos.x; drag.y=worldPos.y; }
+        else if(drag.type==='move'){
+            if(!drag.moved && Math.hypot(worldPos.x - drag.startX, worldPos.y - drag.startY) > 3) drag.moved = true;
+            if(drag.moved){
+                const rawDx = worldPos.x - drag.startX, rawDy = worldPos.y - drag.startY;
+                const firstComp = drag.comps[0];
+                const targetX = snap(firstComp.startX + rawDx), targetY = snap(firstComp.startY + rawDy);
+                const deltaX = targetX - firstComp.startX, deltaY = targetY - firstComp.startY;
+                drag.comps.forEach(item => {
+                    const comp = byId(item.id);
+                    if(comp){ comp.x = item.startX + deltaX; comp.y = item.startY + deltaY; }
+                });
+            }
+        }
+        return;
+    }
+    if(isPanning){
+        V.x=panStartView.x-(event.clientX-panStartScreen.x)/V.zoom;
+        V.y=panStartView.y-(event.clientY-panStartScreen.y)/V.zoom;
+    }
+}
+
+function onMouseUp(event){
+    const worldPos=screenToWorld(event.clientX,event.clientY);
+
+    for(const m of MENUS){
+        if(hitTestPanel(m,worldPos.x,worldPos.y)){
+            const itemIndex=hitTestMenuItem(m,worldPos.x,worldPos.y);
+            if(itemIndex>=0&&itemIndex===m.pressedItemIndex){
+                const item=m.items[itemIndex];
+                if(item.type==='spawnItem') addComp(item.compType, V.x, V.y);
+                else { const typeDef=MENU_ITEM_TYPES[item.type]; if(typeDef&&typeDef.onPress) typeDef.onPress(item); }
+            }
+        }
+        m.title.isDragging=false; m.panel.isDragging=false;
+        if(m.isDraggingSlider){m.isDraggingSlider=false;m.dragSliderItemIndex=-1;}
+        if(m.pressedItemIndex>=0) m.pressedItemIndex=-1;
+    }
+
+    if(boxSelect){
+        const minX=Math.min(boxSelect.startX, boxSelect.endX), maxX=Math.max(boxSelect.startX, boxSelect.endX);
+        const minY=Math.min(boxSelect.startY, boxSelect.endY), maxY=Math.max(boxSelect.startY, boxSelect.endY);
+        comps.forEach(c=>{
+            const {w, h}=dims(c);
+            if(c.x+w>=minX && c.x<=maxX && c.y+h>=minY && c.y<=maxY) selIDs.add(c.id);
+        });
+        boxSelect=null; addLog(`框选了 ${selIDs.size} 个元件`);
+    }
+
+    if(drag){
+        const d=drag; drag=null;
+        if(d.type==='wire'){
+            const t=hitPin(worldPos);
+            if(t&&t.side!==d.from.side){
+                connect(d.from, t);
+            }
+        }
+    }
+    if(isPanning) isPanning=false;
+}
+
+function onWheel(event){
+    event.preventDefault();
+    const zoomFactor=event.deltaY>0?0.9:1.1;
+    const newZoom=Math.max(V.minZoom,Math.min(V.maxZoom,V.zoom*zoomFactor));
+    const beforeWorld=screenToWorld(event.clientX,event.clientY);
+    V.zoom=newZoom;
+    const afterWorld=screenToWorld(event.clientX,event.clientY);
+    V.x+=beforeWorld.x-afterWorld.x; V.y+=beforeWorld.y-afterWorld.y;
+}
+
+function onTouchStart(event){
+    event.preventDefault();
+    const touches=event.touches;
+    if(touches.length===1){
+        const t = touches[0];
+        const worldPos = screenToWorld(t.clientX, t.clientY);
+        const clickedComp = hitBody(worldPos);
+
+        if(longPressTimer) clearTimeout(longPressTimer);
+        longPressTimer = setTimeout(()=>{ showCtxMenu(t.clientX, t.clientY, clickedComp); addLog('触发长按右键菜单'); }, 600);
+        onMouseDown({clientX:t.clientX,clientY:t.clientY,button:0,preventDefault:()=>{},stopPropagation:()=>{}});
+    }else if(touches.length===2){
+        if(longPressTimer) clearTimeout(longPressTimer);
+        isTouchPanning=false; isTouchPinching=true;
+        const dx=touches[0].clientX-touches[1].clientX, dy=touches[0].clientY-touches[1].clientY;
+        touchPinchStartDist=Math.hypot(dx,dy); touchPinchStartZoom=V.zoom;
+        touchPinchCenter={x:(touches[0].clientX+touches[1].clientX)/2,y:(touches[0].clientY+touches[1].clientY)/2};
+        touchPinchView={x:V.x,y:V.y};
+    }
+}
+
+function onTouchMove(event){
+    event.preventDefault();
+    const touches=event.touches;
+    if(touches.length===1){
+        if(longPressTimer) clearTimeout(longPressTimer);
+        const t = touches[0];
+        onMouseMove({clientX:t.clientX,clientY:t.clientY});
+    }else if(touches.length===2&&isTouchPinching){
+        if(longPressTimer) clearTimeout(longPressTimer);
+        const dx=touches[0].clientX-touches[1].clientX, dy=touches[0].clientY-touches[1].clientY;
+        const dist=Math.hypot(dx,dy), zoomFactor=dist/touchPinchStartDist;
+        const newZoom=Math.max(V.minZoom,Math.min(V.maxZoom,touchPinchStartZoom*zoomFactor));
+        const beforeWorld=screenToWorld(touchPinchCenter.x,touchPinchCenter.y);
+        V.zoom=newZoom;
+        V.x=touchPinchView.x-((touches[0].clientX+touches[1].clientX)/2-touchPinchCenter.x)/V.zoom;
+        V.y=touchPinchView.y-((touches[0].clientY+touches[1].clientY)/2-touchPinchCenter.y)/V.zoom;
+    }
+}
+
+function onTouchEnd(event){
+    event.preventDefault();
+    if(longPressTimer) clearTimeout(longPressTimer);
+    if(event.touches.length<2) isTouchPinching=false;
+    if(!event.touches.length && event.changedTouches.length>0){
+        const t = event.changedTouches[0];
+        onMouseUp({clientX:t.clientX,clientY:t.clientY});
+    }
+}
+
+function updateMenuHover(worldX,worldY){
+    let overAny=false;
+    for(const m of MENUS){
+        m.toggleBtn.isOver=hitTestToggleBtn(m,worldX,worldY);
+        if(m.toggleBtn.isOver) overAny=true;
+        m.hoveredItemIndex=-1;
+        if(hitTestPanel(m,worldX,worldY)){
+            const itemIndex=hitTestMenuItem(m,worldX,worldY);
+            if(itemIndex>=0){m.hoveredItemIndex=itemIndex;overAny=true;}
+        }
+    }
+}
+
+function togglePanel(menu){
+    const p=menu.panel;
+    p.expanded=!p.expanded;
+    if(p.expanded){p.targetWidth=menu.title.width+LAYOUT.btnSize+LAYOUT.gap;p.targetHeight=calculatePanelHeight(menu);}else{p.targetWidth=0;p.targetHeight=0;}
+}
+
+function calculatePanelHeight(menu){
+    let totalHeight=20;
+    for(let i=0;i<menu.items.length;i++){ totalHeight+=getMenuItemHeight(menu.items[i])+2; }
+    return totalHeight;
+}
+
+function updateMenuAnimation(){
+    for(const m of MENUS){
+        const p=m.panel;
+        p.currentWidth+=(p.targetWidth-p.currentWidth)*p.animSpeed;
+        p.currentHeight+=(p.targetHeight-p.currentHeight)*p.animSpeed;
+        if(Math.abs(p.currentWidth-p.targetWidth)<0.5) p.currentWidth=p.targetWidth;
+        if(Math.abs(p.currentHeight-p.targetHeight)<0.5) p.currentHeight=p.targetHeight;
+    }
+}
+
+function renderLoop(){renderFrame();updateMenuAnimation();requestAnimationFrame(renderLoop);}
+
+// ============================================================
+// 渲染核心：修复波形名称渲染与动态轨道
+// ============================================================
+function renderFrame(){
+    X.fillStyle='#0a0a0a';X.fillRect(0,0,innerWidth,innerHeight);
+    X.save();
+    const cx=innerWidth/2,cy=innerHeight/2;
+    X.translate(cx,cy);X.scale(V.zoom,V.zoom);X.translate(-V.x,-V.y);
+
+    if(P.showGrid) drawGrid();
+    if(P.showAxes) drawAxes(innerWidth,innerHeight);
+
+    for(const w of wires){
+        const g=wireGeom(w);
+        if(!g) continue;
+        const on=VAL.get(w.from.c+':'+w.from.p)===1;
+        const isSel=selW===w.id;
+        X.beginPath(); X.moveTo(g.a.x,g.a.y);
+        X.bezierCurveTo(g.c1.x,g.c1.y,g.c2.x,g.c2.y,g.b.x,g.b.y);
+        X.lineWidth=isSel?2.5:1.5; X.strokeStyle=isSel?'#38bdf8':(on?HI:LO); X.stroke();
+        drawConnectionNode(g.a.x, g.a.y, true);
+        drawConnectionNode(g.b.x, g.b.y, true);
+    }
+
+    if(drag&&drag.type==='wire'){
+        const c=byId(drag.from.id);
+        if(c){
+            const t=pinTip(c,drag.from.side,drag.from.p);
+            const dx=Math.max(40, Math.abs(drag.x - t.x) * 0.5);
+            const c1 = {x: t.x + dx, y: t.y}, c2 = {x: drag.x - dx, y: drag.y};
+            X.beginPath(); X.moveTo(t.x, t.y); X.bezierCurveTo(c1.x, c1.y, c2.x, c2.y, drag.x, drag.y);
+            X.lineWidth=1.5; X.strokeStyle='rgba(110, 197, 255, 0.6)'; X.stroke();
+            drawConnectionNode(t.x, t.y, true);
+            drawConnectionNode(drag.x, drag.y, true);
+        }
+    }
+
+    for(const c of comps) drawComp(c);
+
+    if(boxSelect){
+        X.fillStyle='rgba(34,197,94,0.1)'; X.strokeStyle='#22c55e'; X.lineWidth=1/V.zoom; X.setLineDash([4,4]);
+        const bx=Math.min(boxSelect.startX, boxSelect.endX), by=Math.min(boxSelect.startY, boxSelect.endY);
+        const bw=Math.abs(boxSelect.endX - boxSelect.startX), bh=Math.abs(boxSelect.endY - boxSelect.startY);
+        X.beginPath(); X.roundRect(bx, by, bw, bh, 2); X.fill(); X.stroke(); X.setLineDash([]);
+    }
+
+    for(const m of MENUS) drawMenuSystem(m);
+    X.restore();
+}
+
+function drawConnectionNode(x, y, connected){
+    X.beginPath(); X.arc(x, y, 3.5, 0, Math.PI*2);
+    X.fillStyle = connected ? '#22c55e' : '#52525b';
+    X.fill(); X.strokeStyle = '#18181b'; X.lineWidth = 1; X.stroke();
+}
+
+function drawGrid(){
+    const gridLevels=[2.5,5,10,20,40,80,160,320,640,1280,2560,5120];
+    let primaryLevel=gridLevels[4];
+    for(let i=0;i<gridLevels.length;i++){
+        const screenSize=gridLevels[i]*V.zoom;
+        if(screenSize>=30&&screenSize<=80){primaryLevel=gridLevels[i];break;}
+        if(screenSize>80&&i>0){const prevScreenSize=gridLevels[i-1]*V.zoom;primaryLevel=prevScreenSize>=30?gridLevels[i-1]:gridLevels[i];break;}
+        if(i===gridLevels.length-1) primaryLevel=gridLevels[i];
+    }
+    drawGridLines(primaryLevel*4,'rgba(255,255,255,'+(0.015*P.gridOpacity/0.2)+')',1);
+    drawGridLines(primaryLevel,'rgba(255,255,255,'+(0.035*P.gridOpacity/0.2)+')',1);
+}
+
+function drawGridLines(gridSize,color,lineWidth){
+    const topLeft=screenToWorld(0,0), bottomRight=screenToWorld(innerWidth,innerHeight);
+    const startX=Math.floor(topLeft.x/gridSize)*gridSize, startY=Math.floor(topLeft.y/gridSize)*gridSize;
+    const endX=Math.ceil(bottomRight.x/gridSize)*gridSize, endY=Math.ceil(bottomRight.y/gridSize)*gridSize;
+    X.strokeStyle=color; X.lineWidth=lineWidth/V.zoom;
+    for(let x=startX;x<=endX;x+=gridSize){X.beginPath();X.moveTo(x,startY);X.lineTo(x,endY);X.stroke();}
+    for(let y=startY;y<=endY;y+=gridSize){X.beginPath();X.moveTo(startX,y);X.lineTo(endX,y);X.stroke();}
+}
+
+function drawAxes(screenWidth,screenHeight){
+    const topLeft=screenToWorld(0,0), bottomRight=screenToWorld(screenWidth,screenHeight);
+    X.strokeStyle='rgba(200,80,80,0.4)'; X.lineWidth=1.5/V.zoom;
+    X.beginPath();X.moveTo(0,topLeft.y);X.lineTo(0,bottomRight.y);X.stroke();
+    X.strokeStyle='rgba(80,200,80,0.4)';
+    X.beginPath();X.moveTo(topLeft.x,0);X.lineTo(bottomRight.x,0);X.stroke();
+}
+
+function drawGateSymbol(type, x, y, w, h){
+    X.strokeStyle='#ffffff'; X.lineWidth=1.5; X.fillStyle='transparent';
+    const cx=x+w/2, cy=y+h/2;
+    if(type==='AND'){
+        X.beginPath(); X.moveTo(x+12,y+10); X.lineTo(cx,y+10); X.arc(cx,cy,h/2-10,-Math.PI/2,Math.PI/2); X.lineTo(x+12,y+h-10); X.closePath(); X.stroke();
+    }else if(type==='OR'){
+        X.beginPath(); X.moveTo(x+10,y+10); X.quadraticCurveTo(x+w*0.5,y+10,x+w-10,cy); X.quadraticCurveTo(x+w*0.5,y+h-10,x+10,y+h-10); X.quadraticCurveTo(x+24,cy,x+10,y+10); X.closePath(); X.stroke();
+    }else if(type==='NOT'){
+        X.beginPath(); X.moveTo(x+14,y+12); X.lineTo(x+w-22,cy); X.lineTo(x+14,y+h-12); X.closePath(); X.stroke();
+        X.beginPath(); X.arc(x+w-16,cy,4,0,Math.PI*2); X.fillStyle='#18181b'; X.fill(); X.stroke();
+    }else if(type==='NAND'){
+        X.beginPath(); X.moveTo(x+10,y+10); X.lineTo(cx-6,y+10); X.arc(cx-6,cy,h/2-10,-Math.PI/2,Math.PI/2); X.lineTo(x+10,y+h-10); X.closePath(); X.stroke();
+        X.beginPath(); X.arc(x+w-10,cy,4,0,Math.PI*2); X.fillStyle='#18181b'; X.fill(); X.stroke();
+    }else if(type==='NOR'){
+        X.beginPath(); X.moveTo(x+8,y+10); X.quadraticCurveTo(x+w*0.45,y+10,x+w-20,cy); X.quadraticCurveTo(x+w*0.45,y+h-10,x+8,y+h-10); X.quadraticCurveTo(x+20,cy,x+8,y+10); X.closePath(); X.stroke();
+        X.beginPath(); X.arc(x+w-10,cy,4,0,Math.PI*2); X.fillStyle='#18181b'; X.fill(); X.stroke();
+    }else if(type==='XOR'){
+        X.beginPath(); X.moveTo(x+12,y+10); X.quadraticCurveTo(x+26,cy,x+12,y+h-10); X.stroke();
+        X.beginPath(); X.moveTo(x+16,y+10); X.quadraticCurveTo(x+w*0.55,y+10,x+w-10,cy); X.quadraticCurveTo(x+w*0.55,y+h-10,x+16,y+h-10); X.quadraticCurveTo(x+28,cy,x+16,y+10); X.closePath(); X.stroke();
+    }else if(type==='XNOR'){
+        X.beginPath(); X.moveTo(x+10,y+10); X.quadraticCurveTo(x+24,cy,x+10,y+h-10); X.stroke();
+        X.beginPath(); X.moveTo(x+14,y+10); X.quadraticCurveTo(x+w*0.5,y+10,x+w-20,cy); X.quadraticCurveTo(x+w*0.5,y+h-10,x+14,y+h-10); X.quadraticCurveTo(x+26,cy,x+14,y+10); X.closePath(); X.stroke();
+        X.beginPath(); X.arc(x+w-10,cy,4,0,Math.PI*2); X.fillStyle='#18181b'; X.fill(); X.stroke();
+    }else{
+        X.fillStyle='#ffffff'; X.font='bold 11px '+FONT; X.textAlign='center'; X.textBaseline='middle';
+        X.fillText(type, cx, cy);
+    }
+}
+
+function drawComp(c){
+    const d=getDef(c.type);
+    if(!d) return;
+    const {w, h}=dims(c), sel=selC===c.id || selIDs.has(c.id);
+
+    const ins = getComponentIns(c);
+    ins.forEach((name, k)=>{
+        const t=pinTip(c,'in',k);
+        const hasConn = inSrc.has(c.id+':'+k);
+        X.strokeStyle=inVal(c.id,k)?HI:LO; X.lineWidth=1.5;
+        X.beginPath(); X.moveTo(c.x,t.y); X.lineTo(t.x,t.y); X.stroke();
+        drawConnectionNode(t.x, t.y, hasConn);
+        if(!d.waveViewer){
+            X.fillStyle='#a1a1aa'; X.font='10px '+FONT; X.textAlign='left'; X.textBaseline='middle';
+            X.fillText(name,c.x+4,t.y);
+        } else {
+            // 轨道名字清晰显示在左边
+            X.fillStyle='#38bdf8'; X.font='10px "SF Mono",monospace'; X.textAlign='left'; X.textBaseline='middle';
+            X.fillText(name, c.x + 8, t.y);
+        }
+    });
+
+    if(!d.waveViewer){
+        d.outs.forEach((name, k)=>{
+            const t=pinTip(c,'out',k), on=VAL.get(c.id+':'+k)===1;
+            const ex=c.x+w;
+            const hasConn = wires.some(w => w.from.c === c.id && w.from.p === k);
+            X.strokeStyle=on?HI:LO; X.lineWidth=1.5;
+            X.beginPath(); X.moveTo(ex,t.y); X.lineTo(t.x,t.y); X.stroke();
+            drawConnectionNode(t.x, t.y, hasConn);
+            X.fillStyle='#a1a1aa'; X.font='10px '+FONT; X.textAlign='right'; X.textBaseline='middle';
+            X.fillText(name,ex-4,t.y);
+        });
+    }
+
+    X.fillStyle='#18181b'; X.strokeStyle=sel?'#38bdf8':'rgba(255,255,255,0.2)'; X.lineWidth=sel?2:1.2;
+    X.beginPath(); X.roundRect(c.x,c.y,w,h,6); X.fill(); X.stroke();
+
+    const cx=c.x+w/2, cy=c.y+h/2;
+    X.textAlign='center'; X.textBaseline='middle';
+
+    if(c.type==='WAVE'){
+        if(!c.trackNames) c.trackNames = ['CH1', 'CH2'];
+        const tNum = c.trackNames.length;
+        const topMargin = 10;
+        const usableH = h - 20;
+        const trackH = usableH / tNum;
+        if(!c.history) c.history = [];
+
+        for(let k=0; k<tNum; k++){
+            const ty = c.y + topMargin + k * trackH;
+            // 每一个轨道之间像表格一样用深浅区别开
+            X.fillStyle = k % 2 === 0 ? '#121217' : '#18181f';
+            X.beginPath(); X.roundRect(c.x + 55, ty, w - 65, trackH, 2); X.fill();
+            X.strokeStyle = 'rgba(255,255,255,0.06)'; X.lineWidth = 1; X.stroke();
+
+            // 绘制该轨道的波形曲线
+            if(c.history.length > 1){
+                X.strokeStyle = '#22c55e'; X.lineWidth = 1.5;
+                X.beginPath();
+                const stepX = (w - 75) / MAX_WAVE_SAMPLES;
+                const startX = c.x + 65;
+                const highY = ty + 6;
+                const lowY = ty + trackH - 6;
+
+                c.history.forEach((sample, sIdx) => {
+                    const x = startX + sIdx * stepX;
+                    const v = sample[k] !== undefined ? sample[k] : 0;
+                    const y = v === 1 ? highY : lowY;
+                    if(sIdx === 0) X.moveTo(x, y);
+                    else X.lineTo(x, y);
+                });
+                X.stroke();
+            }
+        }
+    }else if(c.type==='SW'){
+        X.fillStyle=c.v?HI:'#ffffff'; X.font='bold 16px '+FONT; X.fillText(c.v?'1':'0',cx,cy);
+    }else if(c.type==='BUS4'){
+        X.fillStyle=HI; X.font='bold 14px "SF Mono",monospace'; X.fillText('0x'+c.v.toString(16).toUpperCase(),cx,cy);
+    }else if(c.type==='CLK'){
+        X.fillStyle='#a1a1aa'; X.font='9px '+FONT; X.fillText('CLK',cx,cy-7);
+        X.fillStyle=c.v?HI:'#ffffff'; X.font='bold 13px '+FONT; X.fillText(c.v?'1':'0',cx,cy+7);
+    }else if(c.type==='LED'){
+        const on=inVal(c.id,0)===1;
+        const r = Math.min(w, h) * 0.32;
+        X.beginPath(); X.arc(cx, cy, r, 0, Math.PI*2); X.fillStyle=on?HI:'#27272a'; X.fill();
+        X.strokeStyle=on?'#16a34a':'#52525b'; X.lineWidth=2; X.stroke();
+    }else if(['AND','OR','NOT','NAND','NOR','XOR','XNOR'].includes(c.type)){
+        drawGateSymbol(c.type, c.x, c.y, w, h);
+    }else if(c.type==='SEG'){
+        const dw=72, dh=104, ox=c.x+(w-dw)/2, oy=c.y+(h-dh)/2, t=10, hw=dh/2-16;
+        const segs=[
+            [ox+10, oy, dw-20, t], [ox+dw-t, oy+10, t, hw], [ox+dw-t, oy+dh/2+6, t, hw],
+            [ox+10, oy+dh-t, dw-20, t], [ox, oy+dh/2+6, t, hw], [ox, oy+10, t, hw], [ox+10, oy+dh/2-t/2, dw-20, t]
+        ];
+        segs.forEach((s, k)=>{
+            X.fillStyle=inVal(c.id, k)?HI:'#27272a';
+            X.beginPath(); X.roundRect(s[0], s[1], s[2], s[3], 3); X.fill();
+        });
+    }else{
+        X.fillStyle='#ffffff'; X.font='bold 11px '+FONT; X.fillText(d.sym||d.name,cx,cy);
+    }
+}
+
+function drawMenuSystem(menu){
+    drawTitleLabel(menu); drawToggleButton(menu); drawPanel(menu);
+}
+function drawTitleLabel(menu){
+    const t=menu.title;
+    X.save(); X.fillStyle=t.bgColor; X.strokeStyle=t.borderColor; X.lineWidth=1/V.zoom;
+    X.beginPath(); X.roundRect(t.worldX,t.worldY,t.width,t.height,t.cornerRadius); X.fill(); X.stroke();
+    X.font='600 '+t.fontSize+'px '+FONT; X.fillStyle='#ffffff'; X.textAlign='left'; X.textBaseline='middle';
+    X.fillText(t.text,t.worldX+8,t.worldY+t.height/2); X.restore();
+}
+function drawToggleButton(menu){
+    const b=menu.toggleBtn, s=b.size;
+    X.save(); X.fillStyle=b.isOver?'rgba(255,255,255,0.08)':b.bgColor; X.strokeStyle=b.isOver?'rgba(255,255,255,0.25)':b.borderColor; X.lineWidth=1/V.zoom;
+    X.beginPath(); X.roundRect(b.worldX,b.worldY,s,s,b.cornerRadius); X.fill(); X.stroke();
+    X.strokeStyle=b.isOver?'#ffffff':'#888888'; X.lineWidth=1.5/V.zoom; X.lineCap='round';
+    const p=menu.panel, cx=b.worldX+s/2, cy=b.worldY+s/2, pd=s*0.25;
+    if(p.expanded||p.currentWidth>10){
+        X.beginPath(); X.moveTo(cx-pd,cy-pd); X.lineTo(cx+pd,cy+pd); X.stroke();
+        X.beginPath(); X.moveTo(cx+pd,cy-pd); X.lineTo(cx-pd,cy+pd); X.stroke();
+    }else{
+        const ls=s*0.14; for(let i=-1;i<=1;i++){X.beginPath(); X.moveTo(cx-pd,cy+i*ls); X.lineTo(cx+pd,cy+i*ls); X.stroke();}
+    }
+    X.restore();
+}
+function drawPanel(menu){
+    const p=menu.panel; if(p.currentWidth<1||p.currentHeight<1) return;
+    X.save(); X.fillStyle=p.bgColor; X.strokeStyle=p.borderColor; X.lineWidth=1/V.zoom;
+    X.beginPath(); X.roundRect(p.worldX,p.worldY,p.currentWidth,p.currentHeight,p.cornerRadius); X.fill(); X.stroke();
+    drawMenuItems(menu,p.worldX,p.worldY+10); X.restore();
+}
+function drawMenuItems(menu,panelX,startY){
+    const p=menu.panel; let currentY=startY, itemWidth=p.currentWidth-24; if(itemWidth<50) return;
+    for(let i=0;i<menu.items.length;i++){
+        const item=menu.items[i], isHovered=i===menu.hoveredItemIndex, isPressed=i===menu.pressedItemIndex;
+        const typeDef=MENU_ITEM_TYPES[item.type];
+        if(typeDef&&typeDef.draw) typeDef.draw(panelX+12,currentY,itemWidth,item,isHovered,isPressed,i,menu);
+        currentY+=getMenuItemHeight(item)+2;
+    }
+}
+
+for(const m of MENUS){ updateMenuDimensions(m); }
+
+setupInputEvents();
+rebuild();
+loadData(EXAMPLES.ha);
+addLog('门电路仿真模拟器初始化完成（波形接收机完美修复版）');
+renderLoop();
+</script>
+</body>
+</html>
